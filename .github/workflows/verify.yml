@@ -1,0 +1,116 @@
+name: Verify
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  platformio:
+    outputs:
+      commit: ${{ steps.package.outputs.commit }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install PlatformIO
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pio"
+          "$RUNNER_TEMP/pio/bin/pip" install platformio==6.1.18
+          echo "$RUNNER_TEMP/pio/bin" >> "$GITHUB_PATH"
+      - name: Build blank and configured examples
+        run: pio run -e esp32doit-devkit-v1 -e configured
+      - name: Test certificate verification and configuration bounds
+        run: python tools/test_native.py
+      - name: Package the Arduino library
+        run: python tools/package_arduino.py
+      - name: Check package version
+        id: package
+        run: |
+          version=$(jq -er '.version' library.json)
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Expected a package version of the form X.Y.Z, got $version"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == [vV]* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package version $version"
+            exit 1
+          fi
+          archive="dist/ESP32Eduroam-$version.zip"
+          grep -Fx "version=$version" library.properties
+          unzip -p "$archive" ESP32Eduroam/library.properties | grep -Fx "version=$version"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Save the installable library
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ESP32Eduroam
+          path: dist/ESP32Eduroam-*.zip
+          if-no-files-found: error
+
+  arduino:
+    needs: platformio
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ESP32Eduroam
+          path: dist
+      - name: Make room for ESP32 toolchains
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+      - name: Install Arduino CLI and the pinned ESP32 core
+        run: |
+          mkdir -p "$RUNNER_TEMP/arduino-cli"
+          curl -fsSL https://downloads.arduino.cc/arduino-cli/arduino-cli_1.6.0_Linux_64bit.tar.gz -o "$RUNNER_TEMP/arduino-cli.tar.gz"
+          echo "321ee249f44c78053234fec0f36101092bc6021bf24939e15e0cc2449c5ed250  $RUNNER_TEMP/arduino-cli.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/arduino-cli.tar.gz" -C "$RUNNER_TEMP/arduino-cli"
+          echo "$RUNNER_TEMP/arduino-cli" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/arduino-cli/arduino-cli" core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          "$RUNNER_TEMP/arduino-cli/arduino-cli" core install esp32:esp32@3.3.12 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+      - name: Compile the installed Arduino ZIP and check the link hook
+        env:
+          ARDUINO_LIBRARY_ENABLE_UNSAFE_INSTALL: "true"
+        run: |
+          arduino-cli lib install --zip-path dist/ESP32Eduroam-*.zip
+          arduino-cli compile --fqbn esp32:esp32:esp32 --build-path "$RUNNER_TEMP/arduino-build" --verbose examples/ThomasMore > "$RUNNER_TEMP/arduino-build.log" 2>&1 || { cat "$RUNNER_TEMP/arduino-build.log"; exit 1; }
+          grep -Fq -- '-Wl,--wrap=mbedtls_x509_crt_verify_restartable' "$RUNNER_TEMP/arduino-build.log"
+          "$HOME/.arduino15/packages/esp32/tools/esp-x32/2601/bin/xtensa-esp32-elf-nm" "$RUNNER_TEMP/arduino-build/ThomasMore.ino.elf" | grep -F ' T __wrap_mbedtls_x509_crt_verify_restartable'
+          arduino-cli compile --fqbn esp32:esp32:esp32 --build-path "$RUNNER_TEMP/arduino-configured" --build-property compiler.cpp.extra_flags=-DEDUROAM_BUILD_FIXTURE examples/ThomasMore
+          grep -aFq 'fixture@example.org' "$RUNNER_TEMP/arduino-configured/ThomasMore.ino.bin"
+
+  release:
+    if: (github.event_name == 'push' && github.event.created && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v'))
+    needs: [platformio, arduino]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ESP32Eduroam
+          path: dist
+      - name: Publish the verified ZIP
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILT_COMMIT: ${{ needs.platformio.outputs.commit }}
+        run: |
+          tag_commit=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$tag_commit" != "$BUILT_COMMIT" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME no longer points to the verified commit"
+            exit 1
+          fi
+          archive="ESP32Eduroam-${GITHUB_REF_NAME#v}.zip"
+          sha256sum "$archive" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "$archive" SHA256SUMS --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes "Install \`$archive\` with Sketch → Include Library → Add .ZIP Library."
