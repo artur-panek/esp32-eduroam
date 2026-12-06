@@ -1,0 +1,11 @@
+.pio/
+.vscode/
+__pycache__/
+dist/
+**/secrets.h
+**/time_config.h
+*.secrets.h
+*.bin
+*.elf
+*.map
+*.log
